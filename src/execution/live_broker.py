@@ -10,6 +10,7 @@ except Exception:
 log = logging.getLogger("live_broker")
 log.setLevel(logging.INFO)
 
+
 class LiveBroker:
     def __init__(
         self,
@@ -30,7 +31,7 @@ class LiveBroker:
         if not hasattr(ccxt, exchange_id):
             raise ValueError(f"Exchange {exchange_id} not supported by ccxt.")
 
-        # ✅ adjustForTimeDifference
+        # === build exchange instance ===
         ex = getattr(ccxt, exchange_id)({
             "apiKey": api_key or os.getenv("API_KEY", ""),
             "secret": secret or os.getenv("API_SECRET", ""),
@@ -38,7 +39,7 @@ class LiveBroker:
             "enableRateLimit": True,
             "options": {
                 "adjustForTimeDifference": True,
-                "recvWindow": recv_window_ms   # ✅ set recvWindow here
+                "recvWindow": recv_window_ms
             },
             **kwargs,
         })
@@ -57,19 +58,17 @@ class LiveBroker:
 
         try:
             self.exchange.load_markets()
-        except Exception:
-            pass
+        except Exception as e:
+            log.warning(f"⚠️ Market load failed: {e}")
 
-        # ✅ Sync clock drift & override ccxt clock
         if self.enable_time_sync and hasattr(self.exchange, "fetch_time"):
             try:
                 self._sync_time()
-                # Force ccxt to use drift-adjusted clock
                 self.exchange.milliseconds = self.now_ms
             except Exception as e:
-                log.warning(f"Time sync failed: {e}")
+                log.warning(f"⚠️ Time sync failed: {e}")
 
-    # -------- Utilities --------
+    # -------- Time Utilities --------
     def _sync_time(self):
         t0 = time.time()
         server_ms = int(self.exchange.fetch_time())
@@ -78,13 +77,14 @@ class LiveBroker:
         local_ms = ((t0 + t1) / 2.0) * 1000.0
         self._last_server_time = server_ms
         self._time_drift_ms = server_ms - local_ms
-        log.info(f"Exchange time drift ≈ {self._time_drift_ms:.1f} ms, RTT ≈ {rtt_ms:.1f} ms")
+        log.info(f"⏱️ Time drift ≈ {self._time_drift_ms:.1f} ms, RTT ≈ {rtt_ms:.1f} ms")
 
     def now_ms(self):
         if self._last_server_time is None:
             return int(time.time() * 1000)
         return int(time.time() * 1000 + self._time_drift_ms)
 
+    # -------- Retry Wrapper --------
     def _retry(self, fn, *args, **kwargs):
         delay = self.backoff
         last = None
@@ -93,11 +93,12 @@ class LiveBroker:
                 return fn(*args, **kwargs)
             except Exception as e:
                 last = e
-                log.warning(f"{fn.__name__} failed (attempt {i+1}/{self.retries}): {e}")
+                log.warning(f"{fn.__name__} failed ({i+1}/{self.retries}): {e}")
                 time.sleep(delay)
-                delay *= 2.0
+                delay *= 2
         raise last
 
+    # -------- Precision Helpers --------
     def new_client_order_id(self) -> str:
         return f"{self.client_id_prefix}-{uuid.uuid4().hex[:16]}"
 
@@ -113,8 +114,10 @@ class LiveBroker:
         except Exception:
             return float(price)
 
-    # -------- Public REST ops --------
-    def create_order(self, symbol: str, side: str, type_: str, amount: float, price: Optional[float] = None, params: Optional[Dict[str, Any]] = None):
+    # -------- Core Trading --------
+    def create_order(self, symbol: str, side: str, type_: str, amount: float,
+                     price: Optional[float] = None,
+                     params: Optional[Dict[str, Any]] = None):
         params = dict(params or {})
         if "clientOrderId" not in params:
             params["clientOrderId"] = self.new_client_order_id()
@@ -124,13 +127,9 @@ class LiveBroker:
         if price is not None and type_.lower() != "market":
             px = self._price_to_precision(symbol, price)
 
-        # 🚀 Place order via ccxt
         order = self._retry(self.exchange.create_order, symbol, type_, side, amt, px, params)
-
-        # ✅ Normalize order id
         order_id = order.get("id") or order.get("orderId") or params["clientOrderId"]
-        order["orderId"] = order_id   # সবসময় থাকবে
-
+        order["orderId"] = order_id
         return order
 
     def cancel_order(self, id: str, symbol: str, params: Optional[Dict[str, Any]] = None):
@@ -148,24 +147,23 @@ class LiveBroker:
     def fetch_ticker(self, symbol: str):
         return self._retry(self.exchange.fetch_ticker, symbol)
 
-    # -------- New Utility: Account Overview --------
+    def load_markets(self):
+        return self._retry(self.exchange.load_markets)
+
+    # -------- Account Overview --------
     def fetch_account_overview(self, include_futures: bool = True) -> Dict[str, Any]:
         bal = self.fetch_balance()
-        spot = {}
-        total_equity = 0.0
-        ticker_cache: Dict[str, float] = {}
+        spot, ticker_cache, total_equity = {}, {}, 0.0
 
         def get_price_in_usdt(asset: str) -> Optional[float]:
             if asset in ("USDT", "BUSD"):
                 return 1.0
-            sym = f"{asset}/USDT"
             try:
-                t = self.fetch_ticker(sym)
+                t = self.fetch_ticker(f"{asset}/USDT")
                 return float(t.get("last", t.get("close", 0.0)))
             except Exception:
                 try:
-                    sym2 = f"{asset}/BTC"
-                    t2 = self.fetch_ticker(sym2)
+                    t2 = self.fetch_ticker(f"{asset}/BTC")
                     btc_price = ticker_cache.get("BTC/USDT")
                     if btc_price is None:
                         btc_price = float(self.fetch_ticker("BTC/USDT")["last"])
@@ -174,22 +172,12 @@ class LiveBroker:
                 except Exception:
                     return None
 
-        free = bal.get("free", {})
-        used = bal.get("used", {})
-        total = bal.get("total", {})
-
-        for asset, tot in total.items():
-            fr = float(free.get(asset, 0.0) or 0.0)
-            us = float(used.get(asset, 0.0) or 0.0)
-            t = float(tot or 0.0)
-            if t == 0:
-                continue
-            price = ticker_cache.get(f"{asset}/USDT")
-            if price is None:
-                price = get_price_in_usdt(asset)
-                if price is not None:
-                    ticker_cache[f"{asset}/USDT"] = price
-            usdt_value = t * (price if price else 0.0)
+        for asset, tot in bal.get("total", {}).items():
+            if not tot: continue
+            fr, us, t = bal["free"].get(asset, 0.0), bal["used"].get(asset, 0.0), float(tot)
+            price = ticker_cache.get(f"{asset}/USDT") or get_price_in_usdt(asset)
+            if price: ticker_cache[f"{asset}/USDT"] = price
+            usdt_value = t * (price or 0.0)
             spot[asset] = {"free": fr, "used": us, "total": t, "usdt_value": usdt_value}
             total_equity += usdt_value
 
@@ -198,24 +186,41 @@ class LiveBroker:
             try:
                 futures_info = self._retry(self.exchange.fetch_balance, {"type": "future"})
             except Exception:
-                futures_info = None
-
-        try:
-            server_time = int(self.exchange.fetch_time())
-        except Exception:
-            server_time = int(time.time() * 1000)
-
-        try:
-            import pandas as _pd
-            rows = [{"asset": a, **info} for a, info in spot.items()]
-            spot_df = _pd.DataFrame(rows).sort_values("usdt_value", ascending=False)
-        except Exception:
-            spot_df = None
+                pass
 
         return {
             "spot": spot,
-            "spot_df": spot_df,
             "total_spot_equity": total_equity,
             "futures": futures_info,
-            "server_time": server_time,
+            "server_time": self.now_ms(),
         }
+
+    # -------- Extra Utilities --------
+    def update_credentials(self, api_key=None, secret=None, password=None, sandbox=None):
+        if api_key: self.exchange.apiKey = api_key
+        if secret: self.exchange.secret = secret
+        if password: self.exchange.password = password
+        if sandbox is not None and hasattr(self.exchange, "set_sandbox_mode"):
+            self.exchange.set_sandbox_mode(sandbox)
+        log.info("🔑 Credentials updated")
+
+    def reconnect(self):
+        try:
+            self.exchange.load_markets()
+            if self.enable_time_sync and hasattr(self.exchange, "fetch_time"):
+                self._sync_time()
+                self.exchange.milliseconds = self.now_ms
+            log.info("🔄 Broker reconnected & markets reloaded")
+        except Exception as e:
+            log.error(f"Reconnect failed: {e}")
+
+    def export_account_overview(self, path="account_snapshot.csv"):
+        ov = self.fetch_account_overview()
+        try:
+            import pandas as pd
+            rows = [{"asset": a, **info} for a, info in ov["spot"].items()]
+            pd.DataFrame(rows).sort_values("usdt_value", ascending=False).to_csv(path, index=False)
+            log.info(f"💾 Account snapshot saved to {path}")
+        except Exception as e:
+            log.error(f"Export failed: {e}")
+        return path
